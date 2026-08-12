@@ -4,6 +4,7 @@ dist/
 *.tgz
 .env
 *.bun-build
+report/
 # Unity project generated files
 unity-project/Library/
 unity-project/Temp/

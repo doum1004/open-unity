@@ -21,6 +21,47 @@ import type {
     WelcomeMessage,
 } from "./types";
 import { createMcpResponse } from "./types";
+import {
+    commandTimedOut,
+    disconnectedMidCommand,
+    editorCompiling,
+    editorInSafeMode,
+    instanceNotConnected,
+    multipleInstancesAmbiguous,
+    noEditorConnected,
+    sendFailed,
+    serverShuttingDown,
+} from "../agent-notes";
+
+/**
+ * Carries a ready-made agent note out of session resolution. Resolution failures are the cases
+ * where the model most needs to be told "nothing ran" — a bare Error message loses that, and the
+ * catch site has no way to reconstruct which of the three distinct causes it was.
+ */
+class SessionResolutionError extends Error {
+    readonly note: McpResponse;
+
+    constructor(note: McpResponse) {
+        super(note.error ?? "Session resolution failed");
+        this.name = "SessionResolutionError";
+        this.note = note;
+    }
+}
+
+/**
+ * Carries an agent note for a command that was already in flight when the connection or the
+ * process went away. Distinct from {@link SessionResolutionError} because the mutation state is
+ * *unknown* here rather than "definitely not applied" — the command had already been sent.
+ */
+class PendingAbortedError extends Error {
+    readonly note: McpResponse;
+
+    constructor(note: McpResponse) {
+        super(note.error ?? "Pending command aborted");
+        this.name = "PendingAbortedError";
+        this.note = note;
+    }
+}
 
 /** Timeouts in seconds (configurable via environment variables) */
 const KEEP_ALIVE_INTERVAL = Number(process.env.KEEP_ALIVE_INTERVAL) || 15;
@@ -52,6 +93,7 @@ export class UnityBridge {
     private pingTimers = new Map<string, ReturnType<typeof setInterval>>();
     private lastPong = new Map<string, number>();
     private activeInstanceHash: string | null = null;
+    private connectionListeners = new Set<(connected: boolean) => void>();
 
     constructor(registry: PluginRegistry) {
         this.registry = registry;
@@ -144,13 +186,16 @@ export class UnityBridge {
         for (const [commandId, pending] of this.pending) {
             if (pending.sessionId === sessionId) {
                 clearTimeout(pending.timer);
-                pending.reject(new Error(`Unity plugin session ${sessionId} disconnected`));
+                // `label` is the project name + hash; the internal session UUID means nothing to
+                // the model and previously leaked into the tool result in place of an explanation.
+                pending.reject(new PendingAbortedError(disconnectedMidCommand(label)));
                 this.pending.delete(commandId);
             }
         }
 
         await this.registry.unregister(sessionId);
         console.log(`[UnityBridge] Disconnected: ${label} (code: ${code})`);
+        this.notifyConnectionChange();
     }
 
     // ------------------------------------------------------------------
@@ -171,12 +216,15 @@ export class UnityBridge {
         try {
             sessionId = await this.resolveSessionId(targetInstance, isFastFail);
         } catch (err) {
+            if (err instanceof SessionResolutionError) return err.note;
             return createMcpResponse(false, undefined, (err as Error).message, "retry");
         }
 
         const ws = this.connections.get(sessionId);
         if (!ws) {
-            return createMcpResponse(false, undefined, "Unity session not available", "retry");
+            // The session was registered a moment ago but its socket is already gone — a
+            // disconnect that raced resolution. Nothing was sent.
+            return noEditorConnected();
         }
 
         const commandId = randomUUID();
@@ -194,16 +242,11 @@ export class UnityBridge {
         return new Promise<McpResponse>((resolve) => {
             const timer = setTimeout(() => {
                 this.pending.delete(commandId);
-                if (isFastFail) {
-                    resolve(createMcpResponse(
-                        false,
-                        undefined,
-                        `Unity did not respond to '${commandType}' within ${effectiveTimeoutMs / 1000}s`,
-                        "retry",
-                    ));
-                } else {
-                    resolve(createMcpResponse(false, undefined, `Command '${commandType}' timed out`));
-                }
+                // A fast-fail probe is cheap and read-only, so its timeout means "the Editor is
+                // not answering" rather than "your mutation is in limbo"; both still route through
+                // the same note so the model gets the mutation-state caveat either way.
+                void this.explainTimeout(commandType, effectiveTimeoutMs / 1000, isFastFail)
+                    .then(resolve);
             }, effectiveTimeoutMs);
 
             this.pending.set(commandId, {
@@ -215,7 +258,11 @@ export class UnityBridge {
                 reject: (error) => {
                     clearTimeout(timer);
                     this.pending.delete(commandId);
-                    resolve(createMcpResponse(false, undefined, error.message, "retry"));
+                    resolve(
+                        error instanceof PendingAbortedError
+                            ? error.note
+                            : createMcpResponse(false, undefined, error.message, "retry"),
+                    );
                 },
                 sessionId,
                 timer,
@@ -234,9 +281,54 @@ export class UnityBridge {
             } catch (err) {
                 clearTimeout(timer);
                 this.pending.delete(commandId);
-                resolve(createMcpResponse(false, undefined, `Failed to send command: ${err}`, "retry"));
+                resolve(sendFailed(String(err)));
             }
         });
+    }
+
+    /**
+     * Turns a bare timeout into something the model can act on.
+     *
+     * A timeout has several very different causes that look identical from here: the project is in
+     * Safe Mode and no tool will EVER run until a human fixes the compile errors; the Editor is
+     * mid-compile and will be fine in a moment; or it is genuinely wedged. Answering all three with
+     * "Command 'X' timed out" is what makes an agent retry the unfixable case forever.
+     *
+     * The probe is a 2s read-only fast-fail command, so the worst case adds 2s to a call that has
+     * already spent its full deadline. If the probe itself fails we fall back to the plain timeout
+     * note rather than guessing.
+     */
+    private async explainTimeout(
+        commandType: string,
+        seconds: number,
+        wasFastFail: boolean,
+    ): Promise<McpResponse> {
+        // Probing with get_editor_state after get_editor_state itself timed out would recurse.
+        if (commandType === "get_editor_state" || wasFastFail) {
+            return commandTimedOut(commandType, seconds);
+        }
+
+        let state: Record<string, unknown> | undefined;
+        try {
+            const probe = await this.sendCommand("get_editor_state", {});
+            if (probe.success) state = probe.data as Record<string, unknown>;
+        } catch {
+            // Fall through to the generic note — a failed probe tells us nothing new.
+        }
+
+        if (!state) return commandTimedOut(commandType, seconds);
+
+        // `is_safe_mode` is absent on older Editor packages; treat undefined as "not in safe mode"
+        // so a version mismatch degrades to the generic note instead of a wrong diagnosis.
+        if (state.is_safe_mode === true) {
+            const count = typeof state.compile_error_count === "number"
+                ? state.compile_error_count
+                : undefined;
+            return editorInSafeMode(count);
+        }
+        if (state.is_compiling === true) return editorCompiling();
+
+        return commandTimedOut(commandType, seconds);
     }
 
     /** Get all connected sessions */
@@ -258,6 +350,30 @@ export class UnityBridge {
     /** Check if any Unity plugins are connected */
     get isConnected(): boolean {
         return this.connections.size > 0;
+    }
+
+    /**
+     * Subscribe to connect/disconnect transitions. Returns an unsubscribe function.
+     *
+     * Used by each MCP session to enable or disable the Editor-dependent half of its tool list,
+     * so an agent with no Unity attached is not offered 30-odd tools that can only fail. The
+     * listener is called after the registry has been updated, so `isConnected` is accurate.
+     */
+    onConnectionChange(listener: (connected: boolean) => void): () => void {
+        this.connectionListeners.add(listener);
+        return () => this.connectionListeners.delete(listener);
+    }
+
+    private notifyConnectionChange(): void {
+        const connected = this.isConnected;
+        for (const listener of this.connectionListeners) {
+            try {
+                listener(connected);
+            } catch (err) {
+                // A listener that throws must not take down the bridge or block the others.
+                console.warn("[UnityBridge] connection listener failed:", err);
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -297,6 +413,7 @@ export class UnityBridge {
         this.pingTimers.set(sessionId, pingTimer);
 
         console.log(`[UnityBridge] Registered: ${data.project_name} (${data.project_hash})`);
+        this.notifyConnectionChange();
     }
 
     private async handleRegisterTools(ws: ServerWebSocket<WsData>, data: { tools: Array<{ name: string; description: string; parameters: Record<string, unknown> }> }): Promise<void> {
@@ -346,7 +463,7 @@ export class UnityBridge {
             if (sessionId) return sessionId;
 
             if (fastFail) {
-                throw new Error(`Unity instance '${targetInstance}' is not connected`);
+                throw new SessionResolutionError(instanceNotConnected(targetInstance));
             }
 
             // Wait briefly for reconnection (domain reload)
@@ -357,14 +474,14 @@ export class UnityBridge {
                 if (retryId) return retryId;
             }
 
-            throw new Error(`Unity instance '${targetInstance}' is not connected`);
+            throw new SessionResolutionError(instanceNotConnected(targetInstance));
         }
 
         // No target — auto-resolve
         const sessions = await this.registry.listSessions();
         if (sessions.size === 0) {
             if (fastFail) {
-                throw new Error("No Unity plugins are currently connected");
+                throw new SessionResolutionError(noEditorConnected());
             }
 
             // Wait for any session to appear
@@ -376,7 +493,7 @@ export class UnityBridge {
                     return retry.keys().next().value!;
                 }
             }
-            throw new Error("No Unity plugins are currently connected");
+            throw new SessionResolutionError(noEditorConnected());
         }
 
         if (sessions.size === 1) {
@@ -391,9 +508,7 @@ export class UnityBridge {
             this.activeInstanceHash = null;
         }
 
-        throw new Error(
-            "Multiple Unity instances are connected. Use set_active_instance with Name@hash from unity://instances.",
-        );
+        throw new SessionResolutionError(multipleInstancesAmbiguous());
     }
 
     // ------------------------------------------------------------------
@@ -427,7 +542,7 @@ export class UnityBridge {
         }
         for (const pending of this.pending.values()) {
             clearTimeout(pending.timer);
-            pending.reject(new Error("Server shutting down"));
+            pending.reject(new PendingAbortedError(serverShuttingDown()));
         }
         for (const ws of this.connections.values()) {
             try {

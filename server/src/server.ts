@@ -29,9 +29,27 @@ import {
     isDevlogWriteAction,
     isMutatingToolCall,
 } from "./devlog-compliance";
+import { devlogReadRequired } from "./agent-notes";
+import { formatToolResult } from "./tools/utils";
+import { LOOP_GUARDED_TOOLS, LoopGuard } from "./loop-guard";
 
 const SERVER_NAME = "unity-ai-tools";
 const SERVER_VERSION = "0.1.0";
+
+/**
+ * Tools that do something useful with no Unity Editor attached. Everything else is suppressed
+ * from `tools/list` until one connects.
+ *
+ * Advertising 36 tools to an agent that cannot use 33 of them is a prompt-engineering problem,
+ * not just a tidiness one: the model picks from what it is shown, so it will confidently call
+ * `manage_gameobject` and get a failure, when what it needed to do was ask the user to open
+ * Unity. Suppressing them makes the offline state legible from the tool list itself.
+ */
+const OFFLINE_CAPABLE_TOOLS: ReadonlySet<string> = new Set([
+    "manage_devlog",
+    "manage_feedback",
+    "set_active_instance",
+]);
 
 function truncateForLog(obj: unknown, maxLen = 200): string {
     const str = JSON.stringify(obj, null, 2);
@@ -52,25 +70,30 @@ function extractExtra(cbArgs: unknown[]): RequestExtra | undefined {
     return undefined;
 }
 
-function getComplianceBlockResult(): { content: Array<{ type: "text"; text: string }> } {
-    return {
-        content: [{
-            type: "text",
-            text: JSON.stringify({
-                error: "Devlog read required before mutating tools.",
-                hint: "Read resource 'unity://project/devlog' first, then retry this tool call.",
-            }, null, 2),
-        }],
-    };
+function getComplianceBlockResult(): ReturnType<typeof formatToolResult> {
+    return formatToolResult(devlogReadRequired());
 }
 
-function wrapToolWithLogging(server: McpServer, compliance: DevlogComplianceTracker): void {
+/** Minimal shape of the SDK's RegisteredTool that the availability controller needs. */
+interface ToggleableTool {
+    enable(): void;
+    disable(): void;
+    enabled: boolean;
+}
+
+function wrapToolWithLogging(
+    server: McpServer,
+    compliance: DevlogComplianceTracker,
+    loopGuard: LoopGuard,
+    handles: Map<string, ToggleableTool>,
+): void {
     const originalTool = server.tool.bind(server);
 
     server.tool = ((...args: unknown[]) => {
         const name = args[0] as string;
         const lastIdx = args.length - 1;
         const originalCb = args[lastIdx] as (...cbArgs: unknown[]) => Promise<unknown>;
+        const guarded = LOOP_GUARDED_TOOLS.has(name);
 
         args[lastIdx] = async (...cbArgs: unknown[]) => {
             const params = cbArgs[0];
@@ -82,6 +105,18 @@ function wrapToolWithLogging(server: McpServer, compliance: DevlogComplianceTrac
                 console.log(`│  BLOCKED: devlog must be read first`);
                 console.log(`└─ END ${name}\n`);
                 return getComplianceBlockResult();
+            }
+
+            // Consulted before dispatch: once this exact call has repeated to the threshold, the
+            // cached (annotated) result is returned without paying the Unity round-trip.
+            if (guarded) {
+                const shortCircuit = loopGuard.precheck(sessionId, name, params);
+                if (shortCircuit) {
+                    console.log(`\n┌─ TOOL CALL: ${name}`);
+                    console.log(`│  SHORT-CIRCUITED: identical call repeated with no progress`);
+                    console.log(`└─ END ${name}\n`);
+                    return shortCircuit;
+                }
             }
 
             console.log(`\n┌─ TOOL CALL: ${name}`);
@@ -99,17 +134,65 @@ function wrapToolWithLogging(server: McpServer, compliance: DevlogComplianceTrac
                 const elapsed = (performance.now() - start).toFixed(0);
                 console.log(`│  Response (${elapsed}ms): ${truncateForLog(result, 500)}`);
                 console.log(`└─ END ${name}\n`);
-                return result;
+                return guarded ? loopGuard.observe(sessionId, name, params, result) : result;
             } catch (err) {
                 const elapsed = (performance.now() - start).toFixed(0);
                 console.error(`│  ERROR (${elapsed}ms): ${err}`);
                 console.log(`└─ END ${name}\n`);
+                // A thrown call made no observable progress, so clear the streak rather than
+                // letting a transient failure leave a stale short-circuit behind.
+                if (guarded) loopGuard.reset(sessionId, name);
                 throw err;
             }
         };
 
-        return (originalTool as Function)(...args);
+        // Capturing the handle here means the 16 register* functions need no changes to
+        // participate in availability gating.
+        const handle = (originalTool as Function)(...args) as ToggleableTool;
+        handles.set(name, handle);
+        return handle;
     }) as typeof server.tool;
+}
+
+/**
+ * Enables or disables the Editor-dependent tools as Unity connects and disconnects, and tells the
+ * client to re-fetch `tools/list` each time.
+ */
+function applyToolAvailability(
+    server: McpServer,
+    handles: Map<string, ToggleableTool>,
+    connected: boolean,
+): void {
+    const suppressed: string[] = [];
+
+    for (const [name, handle] of handles) {
+        const shouldBeEnabled = connected || OFFLINE_CAPABLE_TOOLS.has(name);
+        if (handle.enabled === shouldBeEnabled) continue;
+        if (shouldBeEnabled) handle.enable();
+        else handle.disable();
+    }
+
+    if (!connected) {
+        for (const name of handles.keys()) {
+            if (!OFFLINE_CAPABLE_TOOLS.has(name)) suppressed.push(name);
+        }
+    }
+
+    // Logged so "why can't the agent use X?" is answerable from the log alone, without
+    // reproducing the connection state by hand.
+    console.log(
+        connected
+            ? `[tools] Unity connected — all ${handles.size} tools available`
+            : `[tools] No Unity connected — ${suppressed.length} tools suppressed, ` +
+              `${handles.size - suppressed.length} available (${[...OFFLINE_CAPABLE_TOOLS].join(", ")})`,
+    );
+
+    try {
+        server.sendToolListChanged();
+    } catch {
+        // Fails when the transport is not connected yet (the initial call at construction time);
+        // the client will fetch the correct list on its first tools/list either way.
+    }
 }
 
 function wrapResourceWithDevlogTracking(server: McpServer, compliance: DevlogComplianceTracker): void {
@@ -139,7 +222,9 @@ export function createMcpServer(bridge: UnityBridge): McpServer {
     });
 
     const compliance = new DevlogComplianceTracker();
-    wrapToolWithLogging(server, compliance);
+    const loopGuard = new LoopGuard();
+    const toolHandles = new Map<string, ToggleableTool>();
+    wrapToolWithLogging(server, compliance, loopGuard, toolHandles);
     wrapResourceWithDevlogTracking(server, compliance);
 
     // Register all tools
@@ -162,6 +247,20 @@ export function createMcpServer(bridge: UnityBridge): McpServer {
 
     // Register resources
     registerResources(server, bridge);
+
+    // Seed the availability state, then track it. Each MCP session gets its own subscription,
+    // torn down with the session so a long-lived server does not accumulate listeners for
+    // sessions that have gone away.
+    applyToolAvailability(server, toolHandles, bridge.isConnected);
+    const unsubscribe = bridge.onConnectionChange((connected) => {
+        applyToolAvailability(server, toolHandles, connected);
+    });
+
+    const previousOnClose = server.server.onclose?.bind(server.server);
+    server.server.onclose = () => {
+        unsubscribe();
+        previousOnClose?.();
+    };
 
     return server;
 }

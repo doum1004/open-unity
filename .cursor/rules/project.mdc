@@ -1,0 +1,123 @@
+---
+description: Project rules for Unity AI Tools. Always apply when working in this repo.
+alwaysApply: true
+---
+
+# Unity AI Tools — Project Rules
+
+## Project Layout
+
+```
+server/ → MCP server (Bun + TypeScript)
+unity-package/ → Unity Editor package (C#), installed via file: link
+unity-project/ → Test Unity project that references unity-package
+skills/ → AI skill markdown files (source of truth)
+```
+
+## Skills
+
+Skills live in `skills/<name>/SKILL.md` and are symlinked into `~/.cursor/skills-cursor/` as directory symlinks. This means:
+- Editing `skills/<name>/SKILL.md` automatically updates the Cursor skill
+- Do NOT duplicate skill content into `.cursor/rules/` — the symlinks handle it
+- When adding a new skill, create the folder under `skills/` then symlink:
+  ```
+  cmd /c mklink /D "%USERPROFILE%\.cursor\skills-cursor\<name>" "<repo-path>\skills\<name>"
+  ```
+
+### Available Skills
+
+| Skill | Purpose |
+|-------|---------|
+| `unity-mcp-tools` | Core orchestrator — tool usage patterns and workflows |
+| `unity-level-design` | Scene composition, lighting, camera setup, feedback loops |
+| `unity-game-architecture` | Script patterns, prefab strategy, ScriptableObjects |
+| `unity-optimization` | Performance review, batching, pooling, profiling workflows |
+| `unity-ui-design` | UI Toolkit-first UI design, responsive layout, UGUI exceptions |
+| `unity-testing-debugging` | Writing tests, console analysis, debugging workflows |
+| `unity-physics-gameplay` | Rigidbody, collisions, raycasting, movement patterns |
+| `unity-2d-game-development` | Sprites, tilemaps, sorting, 2D camera, lighting, animation |
+| `unity-game-dev-workflow` | Iterative build phases, prefab workflows, input system patterns |
+| `unity-scene-management` | Scene hierarchy, loading, and organization |
+| `unity-dev-planning` | Persistent development journal — plans, iterations, cross-session context |
+
+## Build & Test Commands
+
+### Server (TypeScript)
+
+```bash
+cd server
+bun install # install dependencies
+bun test # run all server tests (80+ tests)
+bun run dev # start dev server with watch
+bun run build # compile standalone binary (dist/umcpserver)
+```
+
+### Unity Package (C#)
+
+The Unity package has NO standalone .csproj — it can only be compiled inside a Unity Editor.
+The `unity-project/` directory is a test Unity project that references the package via:
+
+```json
+// unity-project/Packages/manifest.json
+{ "com.unity-ai-tools": "file:../../unity-package" }
+```
+
+**To verify C# compilation, run Unity in batch mode:**
+
+```powershell
+# Windows (adjust Unity version path as needed):
+& "C:\Program Files\Unity\Hub\Editor\<VERSION>\Editor\Unity.exe" `
+ -batchmode -quit `
+ -projectPath "<WORKSPACE>/unity-project" `
+ -logFile -
+
+# Look for exit code 0 = success, 1 = compile errors
+# Filter output for errors: | Select-String "error CS"
+```
+
+**Available Unity versions may differ per machine.** Check installed versions:
+```powershell
+Get-ChildItem "C:\Program Files\Unity\Hub\Editor" -Directory
+```
+
+The project targets Unity 6000.x (Unity 6). Any 6000.x editor version should work.
+
+### IMPORTANT: Always verify after C# changes
+
+After modifying ANY `.cs` file in `unity-package/`, you MUST run the Unity batch mode
+compilation check above to catch errors. The C# code uses Unity-specific APIs that
+cannot be validated with `dotnet build` or any standalone compiler.
+
+Common pitfalls:
+- Missing `using` directives (e.g. `ToolParams` is in `UnityAITools.Editor.Services`)
+- Unity API changes across versions (e.g. `computedStyle` → `resolvedStyle` in Unity 6000.x)
+- `System.Diagnostics.Process.Kill(bool)` does not exist in Unity's .NET runtime — use platform-specific kill commands instead
+
+## Code Conventions
+
+### C# (unity-package)
+
+- All tool handlers implement `IToolHandler` from `UnityAITools.Editor.Tools`
+- Handlers use `EditorApplication.update` callback pattern to run on main thread
+- `ToolParams` (in `UnityAITools.Editor.Services`) wraps JSON parameter parsing
+- `CommandResult` (in `UnityAITools.Editor.Transport`) is the standard return type
+- Register new handlers in `McpBackgroundService.Setup()` via `_dispatcher.RegisterHandler()`
+- Use `EditorApplication.delayCall` for any Unity API call that may run off the main thread
+
+### TypeScript (server)
+
+- Tools go in `server/src/tools/<name>.ts` and export a `register*Tools()` function
+- Add the export to `server/src/tools/index.ts` (barrel file)
+- Register in `server/src/server.ts` inside `createMcpServer()`
+- Use `formatToolResult()` from `./utils` for standard MCP response formatting
+- Use `bridge.sendCommand()` to forward commands to Unity
+
+## Key Namespaces
+
+| Namespace | Purpose |
+|-----|---|
+| `UnityAITools.Editor.Tools` | Tool handlers (ScriptHandler, SceneHandler, etc.) + `IToolHandler` |
+| `UnityAITools.Editor.Transport` | WebSocket client, CommandDispatcher, MessageTypes, CommandResult |
+| `UnityAITools.Editor.Services` | Background service, ToolParams, ServerProcessManager, SnapshotManager |
+| `UnityAITools.Editor.Windows` | McpControlWindow (UI) |
+| `UnityAITools.Editor.Annotations` | Scene annotation overlay system |

@@ -18,7 +18,9 @@ export function registerAnalysisTools(server: McpServer, bridge: UnityBridge): v
         },
         async (params) => {
             const response = await bridge.sendCommand("analyze_scene", params);
-            return formatToolResult(response);
+            // No paging parameter: the useful narrowing here is dropping include_details, so the
+            // truncation hint says "narrow" rather than offering a page that does not exist.
+            return formatToolResult(response, { toolName: "analyze_scene" });
         },
     );
 

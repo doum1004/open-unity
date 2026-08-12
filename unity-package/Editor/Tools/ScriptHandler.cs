@@ -58,8 +58,7 @@ namespace UnityAITools.Editor.Tools
             var contents = p.RequireString("contents");
             var overwrite = p.GetBool("overwrite") ?? false;
 
-            var fullPath = Path.Combine(Application.dataPath, "..", path);
-            fullPath = Path.GetFullPath(fullPath);
+            var fullPath = ProjectPathGuard.ResolveInsideProject(path);
 
             if (File.Exists(fullPath) && !overwrite)
             {
@@ -74,15 +73,14 @@ namespace UnityAITools.Editor.Tools
             File.WriteAllText(fullPath, contents);
             AssetDatabase.ImportAsset(path);
 
-            return new CommandResult
+            var data = new Dictionary<string, object>
             {
-                success = true,
-                data = new Dictionary<string, object>
-                {
-                    { "path", path },
-                    { "created", true }
-                }
+                { "path", path },
+                { "created", true }
             };
+            AppendValidation(data, path, contents);
+
+            return new CommandResult { success = true, data = data };
         }
 
         private CommandResult ManageScript(ToolParams p)
@@ -90,8 +88,7 @@ namespace UnityAITools.Editor.Tools
             var action = p.RequireString("action");
             var path = p.RequireString("path");
 
-            var fullPath = Path.Combine(Application.dataPath, "..", path);
-            fullPath = Path.GetFullPath(fullPath);
+            var fullPath = ProjectPathGuard.ResolveInsideProject(path);
 
             switch (action)
             {
@@ -135,8 +132,7 @@ namespace UnityAITools.Editor.Tools
         private CommandResult DeleteScript(ToolParams p)
         {
             var path = p.RequireString("path");
-            var fullPath = Path.Combine(Application.dataPath, "..", path);
-            fullPath = Path.GetFullPath(fullPath);
+            var fullPath = ProjectPathGuard.ResolveInsideProject(path);
 
             if (!File.Exists(fullPath))
                 return new CommandResult { success = false, error = $"File not found: {path}" };
@@ -153,8 +149,7 @@ namespace UnityAITools.Editor.Tools
         private CommandResult GetSha(ToolParams p)
         {
             var path = p.RequireString("path");
-            var fullPath = Path.Combine(Application.dataPath, "..", path);
-            fullPath = Path.GetFullPath(fullPath);
+            var fullPath = ProjectPathGuard.ResolveInsideProject(path);
 
             if (!File.Exists(fullPath))
                 return new CommandResult { success = false, error = $"File not found: {path}" };
@@ -190,8 +185,7 @@ namespace UnityAITools.Editor.Tools
             if (string.IsNullOrEmpty(initialSha))
                 return new CommandResult { success = false, error = "Missing 'sha' parameter" };
 
-            var fullPath = Path.Combine(Application.dataPath, "..", path);
-            fullPath = Path.GetFullPath(fullPath);
+            var fullPath = ProjectPathGuard.ResolveInsideProject(path);
 
             if (!File.Exists(fullPath))
                 return new CommandResult { success = false, error = $"File not found: {path}" };
@@ -245,16 +239,17 @@ namespace UnityAITools.Editor.Tools
             File.WriteAllText(fullPath, contents);
             AssetDatabase.ImportAsset(path);
 
-            return new CommandResult
+            var data = new Dictionary<string, object>
             {
-                success = true,
-                data = new Dictionary<string, object>
-                {
-                    { "path", path },
-                    { "sha", ComputeSha(contents) },
-                    { "editsApplied", editsRaw.Count }
-                }
+                { "path", path },
+                // The post-edit sha, so a follow-up edit in the same turn does not need a
+                // round-trip through get_sha to continue.
+                { "sha", ComputeSha(contents) },
+                { "editsApplied", editsRaw.Count }
             };
+            AppendValidation(data, path, contents);
+
+            return new CommandResult { success = true, data = data };
         }
 
         private CommandResult ApplyTextEdits(ToolParams p)
@@ -267,8 +262,24 @@ namespace UnityAITools.Editor.Tools
             var contents = p.RequireString("contents");
             var path = p.GetString("path") ?? "Assets/Scripts/__validation_temp__.cs";
 
-            // Basic structural validation without triggering a full recompile.
-            // Checks for common C# syntax issues.
+            var data = new Dictionary<string, object> { { "path", path } };
+            foreach (var kvp in StructurallyValidateCSharp(contents))
+                data[kvp.Key] = kvp.Value;
+
+            return new CommandResult { success = true, data = data };
+        }
+
+        /// <summary>
+        /// Basic structural validation without triggering a full recompile — brace balance and
+        /// the declarations a Unity script is expected to have.
+        ///
+        /// Returned as a field bag so <see cref="CreateScript"/> and <see cref="ApplyScriptEdits"/>
+        /// can merge it straight into their own results. Folding it into the write means the model
+        /// sees "you wrote it AND here is what is wrong with it" in one result, instead of having
+        /// to remember a follow-up `validate_script` call it frequently skips.
+        /// </summary>
+        private static Dictionary<string, object> StructurallyValidateCSharp(string contents)
+        {
             var issues = new List<Dictionary<string, object>>();
 
             // Check brace balance
@@ -290,18 +301,32 @@ namespace UnityAITools.Editor.Tools
             if (!contents.TrimStart().StartsWith("using ") && !contents.TrimStart().StartsWith("//") && !contents.TrimStart().StartsWith("#"))
                 issues.Add(new Dictionary<string, object> { { "type", "warning" }, { "message", "Script does not start with using directives" } });
 
-            return new CommandResult
+            return new Dictionary<string, object>
             {
-                success = true,
-                data = new Dictionary<string, object>
-                {
-                    { "path", path },
-                    { "valid", issues.Count == 0 },
-                    { "issues", issues },
-                    { "issue_count", issues.Count },
-                    { "note", "Basic structural validation only. Full compilation errors are shown after refresh_unity." }
-                }
+                { "validated", true },
+                { "valid", issues.Count == 0 },
+                { "issues", issues },
+                { "issue_count", issues.Count },
+                // Stated in every result carrying these fields: a model that reads `valid: true`
+                // as "it compiles" will skip refresh_unity and miss real errors.
+                { "note", "Basic structural validation only. Full compilation errors are shown after refresh_unity." }
             };
+        }
+
+        /// <summary>
+        /// Merges structural validation into a write result, for `.cs` files only. Other file
+        /// types get `validated: false` rather than a misleading pass.
+        /// </summary>
+        private static void AppendValidation(Dictionary<string, object> data, string path, string contents)
+        {
+            if (!path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
+            {
+                data["validated"] = false;
+                return;
+            }
+
+            foreach (var kvp in StructurallyValidateCSharp(contents))
+                data[kvp.Key] = kvp.Value;
         }
     }
 }

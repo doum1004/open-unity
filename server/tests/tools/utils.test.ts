@@ -1,5 +1,24 @@
 import { describe, test, expect } from "bun:test";
-import { formatToolResult, parseVector, parseBool } from "../../src/tools/utils";
+import {
+    formatToolResult,
+    MAX_RESULT_CHARS,
+    MAX_RESULT_LABEL,
+    parseVector,
+    parseBool,
+} from "../../src/tools/utils";
+
+/** Builds a payload whose serialized form comfortably exceeds the cap. */
+function bigEntries(count: number) {
+    return Array.from({ length: count }, (_, i) => ({
+        index: i,
+        message: `Log entry ${i} `.repeat(20),
+        stack: "at Foo.Bar () [0x00000] in <filename unknown>:0 ".repeat(5),
+    }));
+}
+
+function textOf(result: ReturnType<typeof formatToolResult>): string {
+    return (result.content[0] as { text: string }).text;
+}
 
 describe("formatToolResult", () => {
     test("formats successful response with data", () => {
@@ -58,6 +77,137 @@ describe("formatToolResult", () => {
         // Only image, no metadata text (no width/height/source/camera)
         expect(result.content).toHaveLength(1);
         expect(result.content[0].type).toBe("image");
+    });
+
+    test("serializes compactly", () => {
+        // Pretty-printing costs ~30% more tokens on these payloads and the model gains nothing.
+        const text = textOf(formatToolResult({ success: true, data: { a: 1, b: { c: 2 } } }));
+        expect(text).not.toContain("\n");
+        expect(text).toBe('{"a":1,"b":{"c":2}}');
+    });
+});
+
+describe("formatToolResult output caps", () => {
+    test("passes small payloads through untouched", () => {
+        const text = textOf(formatToolResult({ success: true, data: { entries: [1, 2, 3] } }));
+        expect(JSON.parse(text)).toEqual({ entries: [1, 2, 3] });
+        expect(text).not.toContain("_truncated");
+    });
+
+    test("caps an oversized payload", () => {
+        const text = textOf(formatToolResult({ success: true, data: { entries: bigEntries(2000) } }));
+        expect(text.length).toBeLessThanOrEqual(MAX_RESULT_CHARS);
+    });
+
+    test("truncates the array and stays valid JSON", () => {
+        const text = textOf(formatToolResult({ success: true, data: { entries: bigEntries(2000) } }));
+        const parsed = JSON.parse(text);
+        expect(parsed.entries.length).toBeGreaterThan(0);
+        expect(parsed.entries.length).toBeLessThan(2000);
+        expect(parsed._truncated.total).toBe(2000);
+        expect(parsed._truncated.shown).toBe(parsed.entries.length);
+    });
+
+    test("preserves sibling summary fields when trimming the array", () => {
+        // The agent needs the summary to interpret the partial list it got.
+        const text = textOf(formatToolResult({
+            success: true,
+            data: { error_count: 2000, scene: "Main.unity", entries: bigEntries(2000) },
+        }));
+        const parsed = JSON.parse(text);
+        expect(parsed.error_count).toBe(2000);
+        expect(parsed.scene).toBe("Main.unity");
+    });
+
+    test("picks the longest array when several are present", () => {
+        const text = textOf(formatToolResult({
+            success: true,
+            data: { warnings: bigEntries(5), errors: bigEntries(2000) },
+        }));
+        const parsed = JSON.parse(text);
+        expect(parsed._truncated.field).toBe("errors");
+        expect(parsed.warnings).toHaveLength(5);
+    });
+
+    test("offers a next page when the tool has a paging parameter", () => {
+        const text = textOf(formatToolResult(
+            { success: true, data: { entries: bigEntries(2000) } },
+            { toolName: "read_console", offsetParam: "offset", sliceOffset: 0 },
+        ));
+        const parsed = JSON.parse(text);
+        expect(parsed._truncated.next_offset).toBe(parsed._truncated.shown);
+        expect(parsed._truncated.hint).toContain("read_console");
+        expect(parsed._truncated.hint).toContain(`offset=${parsed._truncated.shown}`);
+    });
+
+    test("next_offset accounts for the offset already applied", () => {
+        const text = textOf(formatToolResult(
+            { success: true, data: { entries: bigEntries(2000) } },
+            { toolName: "read_console", offsetParam: "offset", sliceOffset: 100 },
+        ));
+        const parsed = JSON.parse(text);
+        // The slice dropped the first 100, so the next page starts after those plus what we showed.
+        expect(parsed._truncated.next_offset).toBe(100 + parsed._truncated.shown);
+    });
+
+    test("tells non-paging tools to narrow instead of naming a parameter that does not exist", () => {
+        const text = textOf(formatToolResult(
+            { success: true, data: { issues: bigEntries(2000) } },
+            { toolName: "analyze_performance" },
+        ));
+        const parsed = JSON.parse(text);
+        expect(parsed._truncated.hint).toContain("narrow the request");
+        expect(parsed._truncated.hint).not.toContain("offset=");
+        expect(parsed._truncated.next_offset).toBeUndefined();
+    });
+
+    test("labels a payload it had to cut mid-value", () => {
+        // No array to trim, so the blunt string cut is the only option — and it must say so,
+        // because the text is no longer parseable JSON.
+        const text = textOf(formatToolResult({
+            success: true,
+            data: { contents: "x".repeat(MAX_RESULT_CHARS * 2) },
+        }));
+        expect(text).toContain("[TRUNCATED]");
+        expect(text).toContain(MAX_RESULT_LABEL);
+        expect(() => JSON.parse(text)).toThrow();
+    });
+
+    test("caps failure payloads too", () => {
+        const text = textOf(formatToolResult({
+            success: false,
+            error: "Too much",
+            data: { entries: bigEntries(2000) },
+        }));
+        expect(text.length).toBeLessThanOrEqual(MAX_RESULT_CHARS);
+    });
+});
+
+describe("formatToolResult offset slicing", () => {
+    test("sliceOffset skips items server-side", () => {
+        const text = textOf(formatToolResult(
+            { success: true, data: { entries: [0, 1, 2, 3, 4] } },
+            { toolName: "read_console", offsetParam: "offset", sliceOffset: 2 },
+        ));
+        expect(JSON.parse(text).entries).toEqual([2, 3, 4]);
+    });
+
+    test("baseOffset does not re-slice", () => {
+        // find_gameobjects' Editor handler already applied the cursor; slicing again here would
+        // silently skip a page.
+        const text = textOf(formatToolResult(
+            { success: true, data: { objects: [0, 1, 2] } },
+            { toolName: "find_gameobjects", offsetParam: "cursor", baseOffset: 50 },
+        ));
+        expect(JSON.parse(text).objects).toEqual([0, 1, 2]);
+    });
+
+    test("offset beyond the end yields an empty list rather than an error", () => {
+        const text = textOf(formatToolResult(
+            { success: true, data: { entries: [0, 1] } },
+            { toolName: "read_console", offsetParam: "offset", sliceOffset: 99 },
+        ));
+        expect(JSON.parse(text).entries).toEqual([]);
     });
 });
 

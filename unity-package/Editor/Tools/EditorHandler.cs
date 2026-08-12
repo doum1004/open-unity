@@ -210,19 +210,28 @@ namespace UnityAITools.Editor.Tools
 
         private CommandResult GetEditorState()
         {
-            return new CommandResult
+            var errorCount = EditorStateProbe.CompileErrorCount;
+            var data = new Dictionary<string, object>
             {
-                success = true,
-                data = new Dictionary<string, object>
-                {
-                    { "is_compiling", EditorApplication.isCompiling },
-                    { "is_playing", EditorApplication.isPlaying },
-                    { "is_paused", EditorApplication.isPaused },
-                    { "ready_for_tools", !EditorApplication.isCompiling },
-                    { "unity_version", Application.unityVersion },
-                    { "platform", Application.platform.ToString() }
-                }
+                { "is_compiling", EditorApplication.isCompiling },
+                { "is_playing", EditorApplication.isPlaying },
+                { "is_paused", EditorApplication.isPaused },
+                // Safe Mode means C# is broken, this package cannot load, and no command will
+                // ever succeed until a human fixes it. The MCP server branches its timeout
+                // message on this so the agent stops retrying an unretryable state.
+                { "is_safe_mode", EditorStateProbe.IsInSafeMode },
+                { "has_compile_errors", errorCount > 0 },
+                { "ready_for_tools", EditorStateProbe.ReadyForTools },
+                { "unity_version", Application.unityVersion },
+                { "platform", Application.platform.ToString() }
             };
+
+            // -1 means the console count could not be read; omit it rather than reporting a
+            // negative error count the agent would have to know to interpret.
+            if (errorCount >= 0)
+                data["compile_error_count"] = errorCount;
+
+            return new CommandResult { success = true, data = data };
         }
 
         private CommandResult GetProjectInfo()

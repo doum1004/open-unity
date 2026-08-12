@@ -25,11 +25,31 @@ namespace UnityAITools.Editor.Services
         /// <summary>
         /// When true, the service will automatically reconnect after domain reloads
         /// and attempt to maintain a persistent connection. Stored in EditorPrefs.
+        /// Main thread only — background callers must use <see cref="AutoConnectCached"/>.
         /// </summary>
         public static bool AutoConnect
         {
             get => EditorPrefs.GetBool(KeyAutoConnect, true);
-            set => EditorPrefs.SetBool(KeyAutoConnect, value);
+            set
+            {
+                _autoConnectMirror = value;
+                EditorPrefs.SetBool(KeyAutoConnect, value);
+            }
+        }
+
+        // EditorPrefs may only be touched on the main thread. This mirrors AutoConnect so the
+        // background monitor and the WebSocket callbacks — which both run off the main thread —
+        // can read the setting without throwing. Kept current by the setter and BackgroundTick.
+        private static volatile bool _autoConnectMirror = true;
+
+        /// <summary>
+        /// Thread-safe snapshot of <see cref="AutoConnect"/>, safe to read from any thread.
+        /// </summary>
+        private static bool AutoConnectCached => _autoConnectMirror;
+
+        private static void RefreshAutoConnectMirror()
+        {
+            _autoConnectMirror = EditorPrefs.GetBool(KeyAutoConnect, true);
         }
 
         public WebSocketClient Client { get; private set; }
@@ -200,7 +220,8 @@ namespace UnityAITools.Editor.Services
                 EditorApplication.delayCall += () => EditorApplication.update -= BackgroundTick;
                 NotifyStatusChanged(); 
                 
-                if (!_isDisconnectingIntentional && AutoConnect)
+                // Fires from the WebSocket receive loop, so read the cached value.
+                if (!_isDisconnectingIntentional && AutoConnectCached)
                 {
                     Debug.LogWarning("[UnityAITools] Unintentional disconnect detected, will auto-reconnect");
                     _ = Task.Run(() => TryReconnectingAsync());
@@ -230,6 +251,9 @@ namespace UnityAITools.Editor.Services
                 _ = Task.Run(() => TryReconnectingAsync());
             }
 
+            // Prime the mirror on the main thread before the monitor starts reading it.
+            EditorApplication.delayCall += RefreshAutoConnectMirror;
+
             // Start the background connection monitor.
             StartMonitor();
         }
@@ -244,6 +268,9 @@ namespace UnityAITools.Editor.Services
             if (now - _lastBackgroundTick < BackgroundTickIntervalSec)
                 return;
             _lastBackgroundTick = now;
+
+            // Main thread — safe to re-read EditorPrefs for the background readers.
+            RefreshAutoConnectMirror();
 
             // Force the editor to stay responsive when unfocused
             if (!UnityEditorInternal.InternalEditorUtility.isApplicationActive)
@@ -362,7 +389,7 @@ namespace UnityAITools.Editor.Services
                     await Task.Delay(MonitorIntervalMs, token);
 
                     // If we should be connected but aren't, trigger a reconnect.
-                    if (!_isDisconnectingIntentional && !Client.IsConnected && !_isConnecting && _wasConnected && AutoConnect)
+                    if (!_isDisconnectingIntentional && !Client.IsConnected && !_isConnecting && _wasConnected && AutoConnectCached)
                     {
                         Debug.Log("[UnityAITools] Monitor: connection lost, triggering reconnect...");
                         await TryReconnectingAsync();

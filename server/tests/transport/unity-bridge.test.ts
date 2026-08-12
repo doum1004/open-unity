@@ -217,6 +217,32 @@ describe("UnityBridge", () => {
             const response = await commandPromise;
             expect(response.success).toBe(false);
         });
+
+        test("disconnect note tells the agent the mutation state is unknown", async () => {
+            const ws = createMockWs();
+            handler.open(ws as any);
+
+            await handler.message(ws as any, JSON.stringify({
+                type: "register",
+                project_name: "Test",
+                project_hash: "hash1",
+                unity_version: "2022.3",
+                project_path: "/test",
+            }));
+
+            const commandPromise = bridge.sendCommand("manage_gameobject", {});
+            await new Promise((r) => setTimeout(r, 10));
+            await handler.close(ws as any, 1000);
+
+            const response = await commandPromise;
+            // The command had already been sent, so whether it applied is genuinely unknown —
+            // the note must say so rather than leaving the agent to assume it failed.
+            expect((response.data as Record<string, unknown>).mutation_state).toBe("unknown");
+            expect(response.hint).toContain("MAY or MAY NOT");
+            // The project label replaces the internal session UUID that used to leak here.
+            expect(response.error).toContain("Test (hash1)");
+            expect(response.error).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-/);
+        });
     });
 
     describe("shutdown", () => {
