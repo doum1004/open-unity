@@ -251,7 +251,7 @@ export function createMcpServer(bridge: UnityBridge): McpServer {
     // Seed the availability state, then track it. Each MCP session gets its own subscription,
     // torn down with the session so a long-lived server does not accumulate listeners for
     // sessions that have gone away.
-    applyToolAvailability(server, toolHandles, bridge.isConnected);
+    applyToolAvailability(server, toolHandles, bridge.isConnectedForClients);
     const unsubscribe = bridge.onConnectionChange((connected) => {
         applyToolAvailability(server, toolHandles, connected);
     });

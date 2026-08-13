@@ -21,6 +21,20 @@ namespace UnityAITools.Editor.Services
         public static McpBackgroundService Instance { get; private set; }
 
         private const string KeyAutoConnect = "UnityAITools_AutoConnect";
+        private const string KeyManageAutoRefresh = "UnityAITools_ManageAutoRefresh";
+
+        /// <summary>
+        /// When true (default), the session suspends Unity's Auto Refresh while connected so domain
+        /// reloads only occur when the agent calls `refresh_unity` — see <see cref="SuspendAutoRefresh"/>.
+        ///
+        /// Turn this off if you would rather Unity keep compiling on its own schedule and accept
+        /// that the MCP connection will drop and reconnect on every script save.
+        /// </summary>
+        public static bool ManageAutoRefresh
+        {
+            get => EditorPrefs.GetBool(KeyManageAutoRefresh, true);
+            set => EditorPrefs.SetBool(KeyManageAutoRefresh, value);
+        }
 
         /// <summary>
         /// When true, the service will automatically reconnect after domain reloads
@@ -54,8 +68,26 @@ namespace UnityAITools.Editor.Services
 
         public WebSocketClient Client { get; private set; }
 
-        private volatile bool _isConnecting;
-        public bool IsConnecting => _isConnecting;
+        /// <summary>
+        /// 0 = idle, 1 = a connect attempt owns the slot.
+        ///
+        /// Interlocked rather than a `volatile bool` because two threads race for it: the WebSocket
+        /// receive loop (via <c>OnDisconnected</c>) and the 2-second background monitor. `volatile`
+        /// gives visibility, not atomicity, so the old `if (!_isConnecting) … _isConnecting = true`
+        /// let both threads pass the guard and both dial. That produced two sockets and two
+        /// `register` messages; the server evicts the older session by project hash, but its socket
+        /// and ping timer linger for up to the 45s ping timeout, and any command already dispatched
+        /// to the evicted session dies with it.
+        /// </summary>
+        private int _connecting;
+
+        public bool IsConnecting => Volatile.Read(ref _connecting) == 1;
+
+        /// <summary>Atomically claims the connect slot. False when another thread already holds it.</summary>
+        private bool TryBeginConnect() => Interlocked.CompareExchange(ref _connecting, 1, 0) == 0;
+
+        /// <summary>Releases the connect slot. Idempotent — safe to call from any settle path.</summary>
+        private void EndConnect() => Interlocked.Exchange(ref _connecting, 0);
         
         // Define an event for status changes so the UI can update
         public event Action OnStatusChanged;
@@ -67,10 +99,10 @@ namespace UnityAITools.Editor.Services
         private int _reconnectAttempt = 0;
         private static readonly int[] ReconnectScheduleMs = { 0, 1000, 3000, 5000, 10000, 30000 };
 
-        // Background refresh: keeps editor responsive and auto-refreshes after MCP commands
+        // Background tick: keeps the editor responsive while unfocused. It no longer refreshes
+        // assets — see the note in Setup() on why ambient refreshes were removed.
         private double _lastBackgroundTick;
         private const double BackgroundTickIntervalSec = 1.0;
-        private volatile bool _pendingRefresh;
 
         // Background reconnect monitor — runs independently of Unity's main thread update loop.
         // This ensures reconnection works even when Unity is unfocused or between domain reloads.
@@ -184,22 +216,20 @@ namespace UnityAITools.Editor.Services
             _dispatcher.RegisterHandler("capture_gameplay", playTestHandler);
             _dispatcher.RegisterHandler("execute_method", playTestHandler);
 
-            // Commands that modify assets/scripts and need a refresh
-            var refreshCommands = new HashSet<string> {
-                "create_script", "manage_script", "delete_script", "script_apply_edits",
-                "apply_text_edits", "manage_asset", "manage_material", "manage_prefabs",
-                "manage_gameobject", "manage_components", "manage_scene", "batch_execute"
-            };
-            _dispatcher.OnCommandExecuted += (cmd) =>
-            {
-                if (refreshCommands.Contains(cmd))
-                    _pendingRefresh = true;
-            };
+            // NOTE: mutating commands deliberately do NOT schedule an automatic AssetDatabase
+            // refresh any more. Doing so fired a refresh — and therefore a compile and a domain
+            // reload — within a second of every script edit, so an agent making five edits caused
+            // five reloads and five WebSocket teardowns. It also raced the `refresh_unity` tool:
+            // that tool polls until `is_compiling` clears, and an ambient refresh starting midway
+            // through made the signal it waits on meaningless.
+            //
+            // Refreshing is now exclusively the agent's decision, via `refresh_unity`, whose
+            // description tells it to call one after editing scripts.
 
             Client = new WebSocketClient(_dispatcher);
             
             Client.OnConnected += () => {
-                _isConnecting = false;
+                EndConnect();
                 _reconnectAttempt = 0;
                 _wasConnected = true;
                 // SessionState and EditorApplication require the main thread;
@@ -209,14 +239,14 @@ namespace UnityAITools.Editor.Services
                     SessionState.SetBool(KeyWasConnected, true);
                     SessionState.SetString(KeyServerUrl, _lastServerUrl);
                     EditorApplication.update += BackgroundTick;
-                    EnsureAutoRefreshEnabled();
+                    SuspendAutoRefresh();
                     EnsureRunInBackgroundEnabled();
                 };
                 NotifyStatusChanged();
             };
             
-            Client.OnDisconnected += () => { 
-                _isConnecting = false;
+            Client.OnDisconnected += () => {
+                EndConnect();
                 EditorApplication.delayCall += () => EditorApplication.update -= BackgroundTick;
                 NotifyStatusChanged(); 
                 
@@ -232,9 +262,9 @@ namespace UnityAITools.Editor.Services
                 }
             };
             
-            Client.OnError += (err) => { 
-                _isConnecting = false; 
-                Debug.LogWarning($"[UnityAITools] WebSocket error: {err}"); 
+            Client.OnError += (err) => {
+                EndConnect();
+                Debug.LogWarning($"[UnityAITools] WebSocket error: {err}");
                 NotifyStatusChanged(); 
             };
 
@@ -278,13 +308,6 @@ namespace UnityAITools.Editor.Services
                 EditorApplication.QueuePlayerLoopUpdate();
                 UnityEditorInternal.InternalEditorUtility.RepaintAllViews();
             }
-
-            // Auto-refresh after mutating commands
-            if (_pendingRefresh)
-            {
-                _pendingRefresh = false;
-                AssetDatabase.Refresh(ImportAssetOptions.ForceUpdate);
-            }
         }
 
         /// <summary>
@@ -318,23 +341,25 @@ namespace UnityAITools.Editor.Services
         /// </summary>
         public void Connect(string serverUrl)
         {
-            if (Client.IsConnected || _isConnecting) return;
+            if (Client.IsConnected) return;
+            // Claim the slot atomically so a UI click cannot race the background monitor.
+            if (!TryBeginConnect()) return;
             _isDisconnectingIntentional = false;
             _lastServerUrl = serverUrl;
-            _isConnecting = true;
             _reconnectAttempt = 0;
             NotifyStatusChanged();
-            _ = Client.ConnectAsync(serverUrl);
+            _ = ConnectGuardedAsync(serverUrl);
         }
 
         public void Disconnect()
         {
             _isDisconnectingIntentional = true;
-            _pendingRefresh = false;
             _reconnectAttempt = 0;
             _wasConnected = false;
             EditorApplication.update -= BackgroundTick;
             SessionState.SetBool(KeyWasConnected, false);
+            // No agent is waiting on a reload once the session is over.
+            ReloadForceWindow.Close();
             RestoreAutoRefreshSetting();
             RestoreRunInBackgroundSetting();
             if (Client != null && Client.IsConnected)
@@ -346,25 +371,55 @@ namespace UnityAITools.Editor.Services
         /// <summary>
         /// Attempts to reconnect using exponential backoff. Runs entirely on a background
         /// thread so it works even when Unity is unfocused or between domain reloads.
+        ///
+        /// The connect slot is claimed for the WHOLE attempt, backoff delay included. Previously
+        /// the flag was only set after the delay, so the 2-second monitor would fire a second
+        /// attempt while the first was still sleeping — two dials, two sessions on the server.
         /// </summary>
         private async Task TryReconnectingAsync()
         {
-            if (_isDisconnectingIntentional || Client.IsConnected || _isConnecting) return;
+            if (_isDisconnectingIntentional || Client.IsConnected) return;
+            if (!TryBeginConnect()) return;
 
             var delayMs = ReconnectScheduleMs[Math.Min(_reconnectAttempt, ReconnectScheduleMs.Length - 1)];
             _reconnectAttempt++;
 
             Debug.Log($"[UnityAITools] Connection lost. Auto-reconnect attempt #{_reconnectAttempt} in {delayMs}ms...");
 
-            if (delayMs > 0)
-                await Task.Delay(delayMs);
+            try
+            {
+                if (delayMs > 0)
+                    await Task.Delay(delayMs);
 
-            if (_isDisconnectingIntentional || Client.IsConnected || _isConnecting) return;
+                if (_isDisconnectingIntentional || Client.IsConnected) return;
 
-            _isConnecting = true;
-            NotifyStatusChanged();
-            // ConnectAsync is thread-safe — ClientWebSocket.ConnectAsync works off the main thread.
-            await Client.ConnectAsync(_lastServerUrl);
+                NotifyStatusChanged();
+                // ConnectAsync is thread-safe — ClientWebSocket.ConnectAsync works off the main thread.
+                await Client.ConnectAsync(_lastServerUrl);
+            }
+            finally
+            {
+                // Release on every path. OnConnected/OnDisconnected/OnError also release, and
+                // EndConnect is idempotent, so a double release is harmless — but a connect that
+                // throws before firing any callback would otherwise wedge the slot shut forever.
+                EndConnect();
+            }
+        }
+
+        /// <summary>
+        /// Connect on behalf of <see cref="Connect"/>, which has already claimed the slot.
+        /// Mirrors the release discipline of <see cref="TryReconnectingAsync"/>.
+        /// </summary>
+        private async Task ConnectGuardedAsync(string serverUrl)
+        {
+            try
+            {
+                await Client.ConnectAsync(serverUrl);
+            }
+            finally
+            {
+                EndConnect();
+            }
         }
 
         /// <summary>
@@ -389,7 +444,9 @@ namespace UnityAITools.Editor.Services
                     await Task.Delay(MonitorIntervalMs, token);
 
                     // If we should be connected but aren't, trigger a reconnect.
-                    if (!_isDisconnectingIntentional && !Client.IsConnected && !_isConnecting && _wasConnected && AutoConnectCached)
+                    // TryReconnectingAsync claims the slot atomically, so this check is only a cheap
+                    // early-out — it is not what prevents a concurrent dial.
+                    if (!_isDisconnectingIntentional && !Client.IsConnected && !IsConnecting && _wasConnected && AutoConnectCached)
                     {
                         Debug.Log("[UnityAITools] Monitor: connection lost, triggering reconnect...");
                         await TryReconnectingAsync();
@@ -441,19 +498,50 @@ namespace UnityAITools.Editor.Services
         }
 
         /// <summary>
-        /// Ensures Auto Refresh is set to "Enabled" (mode 1) so Unity recompiles
-        /// scripts immediately — even when the editor window doesn't have OS focus.
-        /// Without this, domain reload stalls until the user alt-tabs back to Unity.
-        /// The previous value is saved so it can be restored on disconnect.
+        /// Suspends Unity's Auto Refresh (mode 0) for the duration of the MCP session, so script
+        /// compilation — and therefore domain reload — happens only when the agent asks for it via
+        /// `refresh_unity`. The previous value is saved and restored on disconnect.
+        ///
+        /// This deliberately inverts what this method used to do. It previously forced Auto Refresh
+        /// to mode 1 ("always"), on the reasoning that a deferred reload stalls until the user
+        /// alt-tabs back to Unity. But mode 1 means *every file the user saves in their IDE*
+        /// immediately triggers a recompile and a domain reload, and a domain reload tears down the
+        /// WebSocket. That made the connection drop constantly during ordinary editing — the exact
+        /// instability this package was reported to have.
+        ///
+        /// Suspending instead makes reloads deterministic: they happen when `refresh_unity` runs
+        /// and at no other time, so the agent knows precisely when the connection will cycle.
+        /// Explicit <c>AssetDatabase.Refresh()</c> is unaffected by this preference, so the tool
+        /// keeps working exactly as before.
+        ///
+        /// The trade-off is real and belongs in front of the user: while connected, their own edits
+        /// will not compile until something requests a refresh. <see cref="ManageAutoRefresh"/>
+        /// exists so they can opt out.
         /// </summary>
-        private static void EnsureAutoRefreshEnabled()
+        /// <summary>
+        /// Re-applies the current <see cref="ManageAutoRefresh"/> setting to a live session, so
+        /// toggling the preference takes effect immediately instead of at the next connect.
+        /// Does nothing when no session is active — there is nothing to suspend or restore.
+        /// </summary>
+        public static void ApplyAutoRefreshPolicy()
         {
+            var connected = Instance?.Client?.IsConnected ?? false;
+            if (!connected) return;
+
+            if (ManageAutoRefresh) SuspendAutoRefresh();
+            else RestoreAutoRefreshSetting();
+        }
+
+        private static void SuspendAutoRefresh()
+        {
+            if (!ManageAutoRefresh) return;
+
             const string key = "kAutoRefreshMode";
             const string savedKey = "UnityAITools_PrevAutoRefreshMode";
             var current = EditorPrefs.GetInt(key, 1);
 
             // 0 = Disabled, 1 = Enabled (always), 2 = Enabled Outside Playmode
-            if (current == 1) return;
+            if (current == 0) return;
 
             if (!SessionState.GetBool("UnityAITools_AutoRefreshOverridden", false))
             {
@@ -461,8 +549,10 @@ namespace UnityAITools.Editor.Services
                 SessionState.SetBool("UnityAITools_AutoRefreshOverridden", true);
             }
 
-            EditorPrefs.SetInt(key, 1);
-            Debug.Log($"[UnityAITools] Auto Refresh changed from mode {current} to 1 (always enabled) for MCP compatibility");
+            EditorPrefs.SetInt(key, 0);
+            Debug.Log(
+                $"[UnityAITools] Auto Refresh suspended (was mode {current}) so domain reloads only " +
+                "happen when the agent calls refresh_unity. Restored on disconnect.");
         }
 
         /// <summary>

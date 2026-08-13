@@ -147,6 +147,11 @@ namespace UnityAITools.Editor.Tools
                 ? ImportAssetOptions.ForceUpdate
                 : ImportAssetOptions.Default;
 
+            // This is the one place a domain reload is deliberately wanted, so it is also the only
+            // place BackgroundReloadForcer is allowed to push one through while Unity is unfocused.
+            // Opened before the refresh so the window covers the compile it kicks off.
+            ReloadForceWindow.Open();
+
             AssetDatabase.Refresh(importOptions);
 
             if (requestCompile)

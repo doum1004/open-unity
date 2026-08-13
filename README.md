@@ -26,6 +26,11 @@ The server starts:
 - **MCP endpoint**: `http://localhost:8090/mcp` (for AI clients)
 - **WebSocket**: `ws://localhost:8091` (for Unity plugin)
 
+Only one instance can own those ports. If the server is already running, a second launch reports
+that and exits instead of taking the ports — stealing them would invalidate every MCP client
+session attached to the running instance. Use `--force` to stop the existing instance and start
+anyway.
+
 ### 2. Install the Unity Package
 
 In Unity: `Window > Package Manager > + > Add package from disk...`
@@ -54,11 +59,41 @@ Ask your AI assistant: *"Create a red, blue and yellow cube"*
 }
 ```
 
+HTTP is the recommended transport. A stdio-launched server has to own the Unity bridge port too,
+so it will refuse to start whenever another instance already holds it — point stdio clients at the
+running server over HTTP instead.
+
+### CLI Flags
+
+| Flag | Effect |
+|------|--------|
+| `--transport stdio` | Use stdio instead of Streamable HTTP |
+| `--force`, `-f` | Stop whatever instance holds the ports and take them. Any MCP client attached to it must reconnect. |
+
+### Environment Variables
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `MCP_PORT` | `8090` | MCP HTTP endpoint port |
+| `WS_PORT` | `8091` | Unity bridge WebSocket port |
+| `UMCP_LOG_FILE` | — | Write all server output to this file instead of stdout/stderr (ignored in stdio mode). Rotates one generation at 8 MB. |
+| `DISCONNECT_GRACE` | `8` | Seconds a Unity disconnect is held back before MCP clients are told |
+| `PING_INTERVAL` / `PING_TIMEOUT` | `10` / `45` | Unity bridge liveness probing, in seconds |
+| `KEEP_ALIVE_INTERVAL` / `SERVER_TIMEOUT` | `15` / `30` | WebSocket keep-alive negotiated with the plugin, in seconds |
+| `DEVLOG_DIR` / `FEEDBACK_DIR` | `server/data/…` | Storage locations for devlog and feedback |
+
+### Logs
+
+A server started from the Control Panel writes to `<project>/Logs/umcpserver.log`, alongside
+Unity's own logs. Its output is deliberately not piped through the Editor: .NET's stream reader
+threads are destroyed by every domain reload, and an undrained pipe eventually blocks the server
+mid-write while MCP clients still believe they are connected.
+
 ## Available Tools
 
 `manage_scene` · `manage_gameobject` · `find_gameobjects` · `manage_components` · `create_script` · `manage_script` · `script_apply_edits` · `validate_script` · `delete_script` · `get_sha` · `apply_text_edits` · `manage_asset` · `manage_material` · `manage_prefabs` · `manage_editor` · `read_console` · `refresh_unity` · `execute_menu_item` · `batch_execute` · `run_tests` · `get_test_job` · `set_active_instance` · `analyze_scene` · `inspect_gameobject` · `get_project_settings` · `analyze_performance` · `simulate_input` · `execute_method` · `read_runtime_state` · `capture_gameplay` · `manage_snapshot` · `manage_devlog` · `manage_feedback` · `capture_editor_window` · `inspect_ui_tree` · `get_annotated_screenshot`
 
-`refresh_unity` automatically exits Play Mode before refreshing/compiling to reduce domain reload teardown errors from runtime object destruction.
+`refresh_unity` automatically exits Play Mode before refreshing/compiling to reduce domain reload teardown errors from runtime object destruction. It is also the only thing that triggers a script compile during a session — see [Connection Stability](#connection-stability) — so call it after editing scripts.
 
 ### Performance Analysis
 
@@ -72,6 +107,28 @@ Ask your AI assistant: *"Create a red, blue and yellow cube"*
 
 The Control Panel includes a **Preferences** section with:
 - **Auto Connect** (default: on) — automatically reconnects after domain reloads and unexpected disconnects
+- **Suspend Auto Refresh While Connected** (default: on) — see below. Takes effect immediately, without reconnecting.
+
+## Connection Stability
+
+A Unity domain reload destroys all managed state, including the WebSocket carrying the MCP bridge.
+Reconnecting after one is unavoidable, so the package instead makes reloads **rare and
+predictable**:
+
+- **Auto Refresh is suspended while connected.** Scripts compile when the agent calls
+  `refresh_unity`, and at no other time — so the agent knows exactly when the connection will
+  cycle. The trade-off: your own edits will not compile until something requests a refresh. Turn
+  **Suspend Auto Refresh While Connected** off to let Unity compile on its own schedule instead,
+  and accept a disconnect/reconnect on every script save. Your original Auto Refresh setting is
+  restored on disconnect.
+- **Mutating tools do not trigger an ambient refresh.** Five script edits used to mean five
+  compiles and five teardowns.
+- **Deferred reloads are only forced through while a requested refresh is in flight.** An
+  unfocused Editor postponing a compile nobody asked for is left alone, which also lets Unity
+  coalesce several edits into one reload.
+- **Brief disconnects are not reported to MCP clients.** A disconnect is held for
+  `DISCONNECT_GRACE` (8s by default) first, so a routine reload does not make the Unity tools
+  disappear from an agent's tool list and reappear a second later.
 
 ## Session Guardrails
 
@@ -120,11 +177,11 @@ cd server
 bun test
 ```
 
-Runs server unit tests covering transport, tools, resources, and utilities.
+Runs 197 unit tests across transport, tools, resources, and utilities.
 
 ### Unity Package
 
-Open the Unity Test Runner (`Window > General > Test Runner`) and run **EditMode** tests. Tests cover `CommandDispatcher`, `MessageTypes`, `ToolParams`, and `MiniJson`.
+Open the Unity Test Runner (`Window > General > Test Runner`) and run **EditMode** tests. Tests cover `CommandDispatcher`, `MessageTypes`, `WebSocketClient`, `ToolParams`, `ConsoleLogCapture`, `EditorConsoleReader`, `ProjectPathGuard`, and `McpBackgroundService`.
 
 ### CI
 

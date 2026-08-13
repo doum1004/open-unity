@@ -59,6 +59,9 @@ namespace UnityAITools.Editor.Services
             _executablePath = EditorPrefs.GetString(PrefKeyExecutablePath, "");
             _healthPort = 8090;
 
+            // Prime the cache on the main thread — the health monitor reads it from a task.
+            GetLogFilePath();
+
             if (string.IsNullOrEmpty(_executablePath) || !File.Exists(_executablePath))
                 _executablePath = AutoDetectBinary() ?? "";
 
@@ -78,6 +81,25 @@ namespace UnityAITools.Editor.Services
 
         public string GetExecutablePath() => _executablePath;
 
+        /// <summary>
+        /// Where a server started from this window writes its log. Lives beside Unity's own logs
+        /// so it is findable without knowing anything about the package layout.
+        ///
+        /// Resolved once on the main thread and cached, because <see cref="Application.dataPath"/>
+        /// may not be read from the background health monitor.
+        /// </summary>
+        public static string GetLogFilePath()
+        {
+            if (_logFilePath == null)
+            {
+                var projectRoot = Path.GetDirectoryName(Application.dataPath);
+                _logFilePath = Path.GetFullPath(Path.Combine(projectRoot, "Logs", "umcpserver.log"));
+            }
+            return _logFilePath;
+        }
+
+        private static string _logFilePath;
+
         public bool StartServer()
         {
             if (IsManagedProcess)
@@ -86,19 +108,39 @@ namespace UnityAITools.Editor.Services
                 return false;
             }
 
+            if (Status == ServerStatus.Running)
+            {
+                Debug.Log(
+                    $"[UnityAITools] An MCP server is already listening on port {_healthPort} — " +
+                    "reusing it rather than starting a second one.");
+                return true;
+            }
+
             var binary = ResolveExecutable();
             if (binary == null) return false;
 
             try
             {
+                var logPath = GetLogFilePath();
                 var psi = new ProcessStartInfo
                 {
                     FileName = binary,
                     UseShellExecute = false,
                     CreateNoWindow = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
                 };
+
+                // Deliberately NOT redirecting stdout/stderr.
+                //
+                // The reader threads .NET starts for a redirected stream belong to the managed
+                // domain, and every assembly reload destroys them; a process picked back up by
+                // ReattachOrphanedProcess can never get them back either. With nobody draining it
+                // the pipe fills after roughly a minute of the server's tool-call logging, the
+                // server's next write blocks forever, and it freezes solid while MCP clients still
+                // believe they are connected. That is why starting the server from this window was
+                // less stable than launching the binary in a terminal.
+                //
+                // The server writes to this file instead — see installFileLogger in server/src/index.ts.
+                psi.EnvironmentVariables["UMCP_LOG_FILE"] = logPath;
 
                 _serverProcess = Process.Start(psi);
                 if (_serverProcess == null)
@@ -109,21 +151,9 @@ namespace UnityAITools.Editor.Services
 
                 SessionState.SetInt(SessionKeyPid, _serverProcess.Id);
 
-                _serverProcess.OutputDataReceived += (_, e) =>
-                {
-                    if (!string.IsNullOrEmpty(e.Data))
-                        Debug.Log($"[MCP Server] {e.Data}");
-                };
-                _serverProcess.ErrorDataReceived += (_, e) =>
-                {
-                    if (!string.IsNullOrEmpty(e.Data))
-                        Debug.LogWarning($"[MCP Server] {e.Data}");
-                };
-
-                _serverProcess.BeginOutputReadLine();
-                _serverProcess.BeginErrorReadLine();
-
-                Debug.Log($"[UnityAITools] MCP server started (PID {_serverProcess.Id}) — {binary}");
+                Debug.Log(
+                    $"[UnityAITools] MCP server started (PID {_serverProcess.Id}) — {binary}\n" +
+                    $"Log: {logPath}");
                 return true;
             }
             catch (Exception ex)
@@ -327,9 +357,20 @@ namespace UnityAITools.Editor.Services
                         EditorApplication.delayCall += () => OnStatusChanged?.Invoke();
                     }
 
-                    if (IsManagedProcess && _serverProcess.HasExited)
+                    // Was `IsManagedProcess && HasExited`, which is a contradiction — that property
+                    // is false precisely when the process has exited — so an exited server was
+                    // never cleaned up and Start stayed disabled until the next domain reload.
+                    if (_serverProcess != null && _serverProcess.HasExited)
                     {
-                        Debug.LogWarning($"[UnityAITools] MCP server process exited with code {_serverProcess.ExitCode}");
+                        var exitCode = _serverProcess.ExitCode;
+                        // Exit code 0 is the server standing down because another instance already
+                        // holds the ports, which is the correct outcome, not a failure.
+                        if (exitCode != 0)
+                        {
+                            Debug.LogWarning(
+                                $"[UnityAITools] MCP server process exited with code {exitCode}. " +
+                                $"See {GetLogFilePath()}");
+                        }
                         _serverProcess.Dispose();
                         _serverProcess = null;
                         SessionState.SetInt(SessionKeyPid, 0);

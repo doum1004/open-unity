@@ -14,6 +14,12 @@ namespace UnityAITools.Editor.Services
     /// Runs a background thread (independent of EditorApplication.update) that
     /// periodically calls UnlockReloadAssemblies, RequestScriptReload, and
     /// QueuePlayerLoopUpdate to push the reload through.
+    ///
+    /// **Gated by <see cref="ReloadForceWindow"/>.** Forcing every background compile is what made
+    /// the MCP connection churn: each reload tears down the WebSocket, and forcing them through
+    /// individually also prevents Unity from coalescing several edits into one reload. So this only
+    /// acts while an agent-requested refresh is in flight. A compile Unity chose to defer because
+    /// nobody is watching is left deferred — that is correct behavior, not a problem to fix.
     /// </summary>
     [InitializeOnLoad]
     public static class BackgroundReloadForcer
@@ -59,7 +65,13 @@ namespace UnityAITools.Editor.Services
                     if (!EditorApplication.isCompiling)
                         continue;
 
-                    // Unity is compiling in the background — force the reload through.
+                    // Only force a reload somebody is actually waiting on. Without this check every
+                    // background compile — including ones caused by the user simply saving a file —
+                    // is pushed through immediately, dropping the WebSocket each time.
+                    if (!ReloadForceWindow.IsOpen)
+                        continue;
+
+                    // An agent-requested refresh is in flight — force the reload through.
                     EditorApplication.QueuePlayerLoopUpdate();
                     UnityEditorInternal.InternalEditorUtility.RepaintAllViews();
 

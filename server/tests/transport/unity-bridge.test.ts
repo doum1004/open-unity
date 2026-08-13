@@ -245,6 +245,73 @@ describe("UnityBridge", () => {
         });
     });
 
+    describe("disconnect grace period", () => {
+        const register = (ws: ReturnType<typeof createMockWs>) =>
+            handler.message(ws as any, JSON.stringify({
+                type: "register",
+                project_name: "Test",
+                project_hash: "hash1",
+                unity_version: "2022.3",
+                project_path: "/test",
+            }));
+
+        test("does not report a disconnect to clients straight away", async () => {
+            const seen: boolean[] = [];
+            bridge.onConnectionChange((c) => seen.push(c));
+
+            const ws = createMockWs();
+            handler.open(ws as any);
+            await register(ws);
+            expect(seen).toEqual([true]);
+
+            await handler.close(ws as any, 1000);
+
+            // A domain reload looks exactly like this for a second or two. Reporting it here is
+            // what made ~33 tools vanish from the agent's registry on every script compile.
+            expect(seen).toEqual([true]);
+            expect(bridge.isConnectedForClients).toBe(true);
+            expect(bridge.isConnected).toBe(false);
+        });
+
+        test("a reconnect inside the window is never reported at all", async () => {
+            const seen: boolean[] = [];
+            bridge.onConnectionChange((c) => seen.push(c));
+
+            const first = createMockWs();
+            handler.open(first as any);
+            await register(first);
+            await handler.close(first as any, 1000);
+
+            const second = createMockWs();
+            handler.open(second as any);
+            await register(second);
+
+            // One transition total: connected. The reload in between is invisible.
+            expect(seen).toEqual([true]);
+            expect(bridge.isConnectedForClients).toBe(true);
+        });
+
+        test("reports the disconnect once the window elapses", async () => {
+            const seen: boolean[] = [];
+            bridge.onConnectionChange((c) => seen.push(c));
+
+            const ws = createMockWs();
+            handler.open(ws as any);
+            await register(ws);
+            await handler.close(ws as any, 1000);
+
+            // Drive the pending timer rather than waiting out the real grace period.
+            const timer = (bridge as any).disconnectNotifyTimer;
+            expect(timer).not.toBeNull();
+            clearTimeout(timer);
+            (bridge as any).disconnectNotifyTimer = null;
+            (bridge as any).emitConnectionChange(false);
+
+            expect(seen).toEqual([true, false]);
+            expect(bridge.isConnectedForClients).toBe(false);
+        });
+    });
+
     describe("shutdown", () => {
         test("cleans up all state", async () => {
             const ws = createMockWs();

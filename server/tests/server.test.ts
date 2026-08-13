@@ -4,6 +4,10 @@ import { createMcpServer } from "../src/server";
 /**
  * Minimal bridge stub. `connected` controls what `createMcpServer` sees at construction time,
  * and `fire` lets a test drive a connect/disconnect transition without a real WebSocket.
+ *
+ * `isConnectedForClients` is the debounced view the real bridge exposes — it is what seeds the
+ * tool list, so the stub has to carry it too. The grace period itself is exercised against the
+ * real UnityBridge in tests/transport/unity-bridge.test.ts.
  */
 function makeMockBridge(connected = false) {
     const listeners = new Set<(connected: boolean) => void>();
@@ -11,6 +15,7 @@ function makeMockBridge(connected = false) {
         sendCommand: mock(async () => ({ success: true, data: {} })),
         getSessions: mock(async () => new Map()),
         isConnected: connected,
+        isConnectedForClients: connected,
         onConnectionChange: mock((listener: (c: boolean) => void) => {
             listeners.add(listener);
             return () => listeners.delete(listener);

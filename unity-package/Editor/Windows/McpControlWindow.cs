@@ -57,6 +57,7 @@ namespace UnityAITools.Editor.Windows
         // Preferences UI
         private Foldout _preferencesFoldout;
         private Toggle _autoConnectToggle;
+        private Toggle _manageAutoRefreshToggle;
 
         private Foldout _debugFoldout;
         private TextField _typesField;
@@ -220,6 +221,9 @@ namespace UnityAITools.Editor.Windows
             _autoConnectToggle = rootVisualElement.Q<Toggle>("auto-connect-toggle");
             if (_autoConnectToggle != null)
                 _autoConnectToggle.value = McpBackgroundService.AutoConnect;
+            _manageAutoRefreshToggle = rootVisualElement.Q<Toggle>("manage-auto-refresh-toggle");
+            if (_manageAutoRefreshToggle != null)
+                _manageAutoRefreshToggle.value = McpBackgroundService.ManageAutoRefresh;
 
             _debugFoldout = rootVisualElement.Q<Foldout>("debug-foldout");
             _typesField = rootVisualElement.Q<TextField>("types-field");
@@ -306,6 +310,16 @@ namespace UnityAITools.Editor.Windows
                 _preferencesFoldout.RegisterValueChangedCallback(evt => EditorPrefs.SetBool("UnityAITools_Foldout_Preferences", evt.newValue));
             if (_autoConnectToggle != null)
                 _autoConnectToggle.RegisterValueChangedCallback(evt => McpBackgroundService.AutoConnect = evt.newValue);
+            if (_manageAutoRefreshToggle != null)
+            {
+                _manageAutoRefreshToggle.RegisterValueChangedCallback(evt =>
+                {
+                    McpBackgroundService.ManageAutoRefresh = evt.newValue;
+                    // Apply immediately rather than waiting for the next connect, so the toggle
+                    // does what it says while a session is already running.
+                    McpBackgroundService.ApplyAutoRefreshPolicy();
+                });
+            }
 
             if (_debugFoldout != null)
                 _debugFoldout.RegisterValueChangedCallback(evt => _showReadConsoleDebug = evt.newValue);

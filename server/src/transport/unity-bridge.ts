@@ -71,6 +71,18 @@ const PING_INTERVAL = Number(process.env.PING_INTERVAL) || 10;
 const PING_TIMEOUT = Number(process.env.PING_TIMEOUT) || 45;
 const FAST_FAIL_TIMEOUT = 2;
 
+/**
+ * Seconds a Unity disconnect is held back before MCP clients are told about it.
+ *
+ * Every script compile triggers a domain reload, which tears the WebSocket down and brings it
+ * back a second or two later. Reporting that immediately makes each MCP session disable ~33 tools
+ * and fire `tools/list_changed`, so an agent that looks during the gap finds the Unity tools
+ * simply gone from its registry — and an agent that had already cached the list is left calling
+ * tools the server now reports as nonexistent. Holding the bad news briefly turns the common case
+ * (a reload) into a no-op, while a real disconnect is still reported within a few seconds.
+ */
+const DISCONNECT_GRACE = Number(process.env.DISCONNECT_GRACE) || 8;
+
 const FAST_FAIL_COMMANDS = new Set(["get_editor_state", "get_project_settings", "ping"]);
 
 /** WebSocket user data attached to each connection */
@@ -94,6 +106,8 @@ export class UnityBridge {
     private lastPong = new Map<string, number>();
     private activeInstanceHash: string | null = null;
     private connectionListeners = new Set<(connected: boolean) => void>();
+    private lastNotifiedConnected = false;
+    private disconnectNotifyTimer: ReturnType<typeof setTimeout> | null = null;
 
     constructor(registry: PluginRegistry) {
         this.registry = registry;
@@ -353,6 +367,18 @@ export class UnityBridge {
     }
 
     /**
+     * Connection state as MCP clients currently see it — i.e. with a pending disconnect still
+     * held back by {@link DISCONNECT_GRACE}.
+     *
+     * A session that initialises *during* a domain reload must seed its tool list from this, not
+     * from {@link isConnected}; otherwise it starts life with the Editor tools suppressed and only
+     * learns better when some later transition happens to fire.
+     */
+    get isConnectedForClients(): boolean {
+        return this.disconnectNotifyTimer !== null ? this.lastNotifiedConnected : this.isConnected;
+    }
+
+    /**
      * Subscribe to connect/disconnect transitions. Returns an unsubscribe function.
      *
      * Used by each MCP session to enable or disable the Editor-dependent half of its tool list,
@@ -366,6 +392,33 @@ export class UnityBridge {
 
     private notifyConnectionChange(): void {
         const connected = this.isConnected;
+
+        // Any transition cancels a deferred one — a reconnect inside the window means the
+        // disconnect never needs to be reported at all.
+        if (this.disconnectNotifyTimer) {
+            clearTimeout(this.disconnectNotifyTimer);
+            this.disconnectNotifyTimer = null;
+        }
+
+        if (!connected && this.lastNotifiedConnected) {
+            this.disconnectNotifyTimer = setTimeout(() => {
+                this.disconnectNotifyTimer = null;
+                if (this.isConnected) return;
+                console.log(
+                    `[UnityBridge] No Editor for ${DISCONNECT_GRACE}s — reporting disconnect to MCP clients`,
+                );
+                this.emitConnectionChange(false);
+            }, DISCONNECT_GRACE * 1000);
+            this.disconnectNotifyTimer.unref?.();
+            return;
+        }
+
+        if (connected === this.lastNotifiedConnected) return;
+        this.emitConnectionChange(connected);
+    }
+
+    private emitConnectionChange(connected: boolean): void {
+        this.lastNotifiedConnected = connected;
         for (const listener of this.connectionListeners) {
             try {
                 listener(connected);
@@ -537,6 +590,10 @@ export class UnityBridge {
 
     /** Clean up all connections and timers */
     shutdown(): void {
+        if (this.disconnectNotifyTimer) {
+            clearTimeout(this.disconnectNotifyTimer);
+            this.disconnectNotifyTimer = null;
+        }
         for (const timer of this.pingTimers.values()) {
             clearInterval(timer);
         }
