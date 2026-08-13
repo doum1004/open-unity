@@ -74,7 +74,9 @@ jobs:
           UNITY_SERIAL: ${{ secrets.UNITY_SERIAL }}
         with:
           projectPath: unity-project
-          unityVersion: 6000.0.23f1
+          # Keep this in sync with unity-project/ProjectSettings/ProjectVersion.txt.
+          # Unity will not reliably open a project last saved by a newer editor.
+          unityVersion: 6000.3.10f1
           testMode: EditMode
           artifactsPath: unity-test-results
           githubToken: ${{ secrets.GITHUB_TOKEN }}

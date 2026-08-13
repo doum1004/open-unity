@@ -6,11 +6,12 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { UnityBridge } from "../transport/unity-bridge";
 import { formatToolResult } from "./utils";
+import { loadToolPrompt } from "./prompts/load-tool-prompt";
 
 export function registerBatchTools(server: McpServer, bridge: UnityBridge): void {
     server.tool(
         "batch_execute",
-        "Execute multiple Unity commands in a single round-trip for 10-100x better performance. Max 25 commands per batch.",
+        loadToolPrompt("batch_execute"),
         {
             commands: z.array(z.object({
                 tool: z.string().describe("Tool name to execute"),

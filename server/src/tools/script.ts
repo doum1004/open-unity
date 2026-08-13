@@ -6,11 +6,12 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { UnityBridge } from "../transport/unity-bridge";
 import { formatToolResult } from "./utils";
+import { loadToolPrompt } from "./prompts/load-tool-prompt";
 
 export function registerScriptTools(server: McpServer, bridge: UnityBridge): void {
     server.tool(
         "create_script",
-        "Create a new C# script file in the Unity project",
+        loadToolPrompt("create_script"),
         {
             path: z.string().describe("Script path relative to Assets (e.g., 'Assets/Scripts/MyScript.cs')"),
             contents: z.string().describe("Full C# script contents"),
@@ -37,7 +38,7 @@ export function registerScriptTools(server: McpServer, bridge: UnityBridge): voi
 
     server.tool(
         "script_apply_edits",
-        "Apply targeted text edits to an existing C# script using SHA verification for safe concurrent editing",
+        loadToolPrompt("script_apply_edits"),
         {
             path: z.string().describe("Script path relative to Assets"),
             sha: z.string().describe("SHA hash of the current file content (from get_sha)"),
@@ -91,7 +92,7 @@ export function registerScriptTools(server: McpServer, bridge: UnityBridge): voi
 
     server.tool(
         "apply_text_edits",
-        "Apply text edits to any text file in the Unity project (not just scripts)",
+        loadToolPrompt("apply_text_edits"),
         {
             path: z.string().describe("File path relative to Assets"),
             sha: z.string().describe("SHA hash of the current file content"),

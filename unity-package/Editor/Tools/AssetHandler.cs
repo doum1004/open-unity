@@ -101,7 +101,7 @@ namespace UnityAITools.Editor.Tools
                 return new CommandResult { success = false, error = $"Asset not found: {path}" };
 
             var importer = AssetImporter.GetAtPath(path);
-            var fullPath = Path.GetFullPath(Path.Combine(Application.dataPath, "..", path));
+            var fullPath = ProjectPathGuard.ResolveInsideProject(path);
             var fileInfo = File.Exists(fullPath) ? new FileInfo(fullPath) : null;
 
             var info = new Dictionary<string, object>

@@ -59,7 +59,13 @@ export function registerGameObjectTools(server: McpServer, bridge: UnityBridge):
         },
         async (params) => {
             const response = await bridge.sendCommand("find_gameobjects", params);
-            return formatToolResult(response);
+            // The Editor already applied `cursor`, so report it as the base rather than
+            // re-slicing here — doing both would silently skip a page.
+            return formatToolResult(response, {
+                toolName: "find_gameobjects",
+                offsetParam: "cursor",
+                baseOffset: params.cursor,
+            });
         },
     );
 }

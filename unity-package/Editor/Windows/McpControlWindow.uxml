@@ -53,6 +53,9 @@
         <!-- Preferences -->
         <ui:Foldout name="preferences-foldout" text="Preferences" class="mcp-preferences-foldout">
             <ui:Toggle name="auto-connect-toggle" label="Auto Connect" />
+            <ui:Toggle name="manage-auto-refresh-toggle" label="Suspend Auto Refresh While Connected" />
+            <ui:Label name="manage-auto-refresh-help" class="mcp-help-text"
+                      text="On: scripts compile only when the AI asks (refresh_unity), so the connection stays stable while you edit. Your own edits will not compile until then. Off: Unity compiles on its own schedule and the connection drops and reconnects on every script save." />
         </ui:Foldout>
 
         <ui:Foldout name="debug-foldout" text="Debug: Read Console Test">

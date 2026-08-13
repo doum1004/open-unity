@@ -6,6 +6,12 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { UnityBridge } from "../transport/unity-bridge";
 import { formatToolResult } from "./utils";
+import { loadToolPrompt } from "./prompts/load-tool-prompt";
+import { armWaitProgress } from "../wait-progress";
+import { editorInSafeMode } from "../agent-notes";
+
+/** How long refresh_unity waits for compilation to finish before reporting a timeout. */
+const REFRESH_WAIT_MS = 90_000;
 
 export function registerEditorTools(server: McpServer, bridge: UnityBridge): void {
     server.tool(
@@ -24,24 +30,31 @@ export function registerEditorTools(server: McpServer, bridge: UnityBridge): voi
 
     server.tool(
         "read_console",
-        "Read Unity console logs, warnings, and errors",
+        loadToolPrompt("read_console"),
         {
             types: z.array(z.enum(["log", "warning", "error"])).optional()
                 .default(["error", "warning"]).describe("Log types to retrieve"),
             count: z.number().optional().default(10).describe("Number of entries to return"),
+            offset: z.number().optional().default(0)
+                .describe("Number of entries to skip. Use the next_offset from a truncated result to page."),
             include_stacktrace: z.boolean().optional().default(false).describe("Include stack traces"),
             format: z.enum(["summary", "detailed"]).optional().default("summary")
                 .describe("Output format"),
         },
         async (params) => {
             const response = await bridge.sendCommand("read_console", params);
-            return formatToolResult(response);
+            // The Editor's read_console has no offset of its own, so the server does the slicing.
+            return formatToolResult(response, {
+                toolName: "read_console",
+                offsetParam: "offset",
+                sliceOffset: params.offset,
+            });
         },
     );
 
     server.tool(
         "refresh_unity",
-        "Refresh Unity asset database and trigger script compilation. Automatically exits Play Mode first to reduce domain-reload teardown errors. When wait_for_ready is true (default), waits for Unity to finish compiling — including surviving the WebSocket disconnect caused by domain reload.",
+        loadToolPrompt("refresh_unity"),
         {
             mode: z.enum(["normal", "force"]).optional().default("normal")
                 .describe("Refresh mode"),
@@ -63,53 +76,83 @@ export function registerEditorTools(server: McpServer, bridge: UnityBridge): voi
                 return formatToolResult(refreshResponse);
             }
 
-            const deadline = Date.now() + 90_000;
+            const started = Date.now();
+            const deadline = started + REFRESH_WAIT_MS;
+
             let isCompiling = (refreshResponse.data as Record<string, unknown>)?.is_compiling === true;
             let reconnected = false;
             let pollCount = 0;
 
-            while (Date.now() < deadline) {
-                await Bun.sleep(isCompiling || !reconnected ? 2000 : 1000);
-                pollCount++;
+            // Reports which of the two very different stalls we are in — still compiling, or
+            // waiting for the Editor to come back after a domain reload.
+            const disposeProgress = armWaitProgress((elapsedMs) => {
+                console.log(
+                    `[refresh_unity] still waiting after ${Math.round(elapsedMs / 1000)}s ` +
+                    `(compiling=${isCompiling}, connected=${reconnected})`,
+                );
+            });
 
-                const stateResponse = await bridge.sendCommand("get_editor_state", {});
+            try {
+                while (Date.now() < deadline) {
+                    await Bun.sleep(isCompiling || !reconnected ? 2000 : 1000);
+                    pollCount++;
 
-                if (!stateResponse.success) {
-                    // Unity is likely disconnected (domain reload). Keep waiting.
-                    reconnected = false;
-                    continue;
-                }
+                    const stateResponse = await bridge.sendCommand("get_editor_state", {});
 
-                reconnected = true;
-                const state = stateResponse.data as Record<string, unknown>;
-                isCompiling = state?.is_compiling === true;
+                    if (!stateResponse.success) {
+                        // Unity is likely disconnected (domain reload). Keep waiting.
+                        reconnected = false;
+                        continue;
+                    }
 
-                if (!isCompiling) {
-                    return {
-                        content: [{
-                            type: "text" as const,
-                            text: JSON.stringify({
+                    reconnected = true;
+                    const state = stateResponse.data as Record<string, unknown>;
+                    isCompiling = state?.is_compiling === true;
+
+                    // Safe Mode never clears on its own, so continuing to poll just burns the
+                    // full 90s before reporting a timeout that misdescribes what happened.
+                    if (state?.is_safe_mode === true) {
+                        return formatToolResult(
+                            editorInSafeMode(
+                                typeof state.compile_error_count === "number"
+                                    ? state.compile_error_count
+                                    : undefined,
+                            ),
+                        );
+                    }
+
+                    if (!isCompiling) {
+                        return formatToolResult({
+                            success: true,
+                            data: {
                                 refreshed: true,
                                 ready: true,
                                 waited_polls: pollCount,
+                                waited_ms: Date.now() - started,
                                 is_compiling: false,
-                            }, null, 2),
-                        }],
-                    };
+                                has_compile_errors: state?.has_compile_errors === true,
+                            },
+                        });
+                    }
                 }
+            } finally {
+                // A leaked timer would report a wait that already ended.
+                disposeProgress();
             }
 
-            return {
-                content: [{
-                    type: "text" as const,
-                    text: JSON.stringify({
-                        refreshed: true,
-                        ready: false,
-                        warning: "Unity is still compiling after 90s timeout",
-                        waited_polls: pollCount,
-                    }, null, 2),
-                }],
-            };
+            return formatToolResult({
+                success: true,
+                data: {
+                    refreshed: true,
+                    ready: false,
+                    warning: `Unity is still compiling after ${REFRESH_WAIT_MS / 1000}s.`,
+                    hint:
+                        "This is a timeout, NOT a compile failure — do not assume the change was rejected. " +
+                        "Call read_console to see what actually happened.",
+                    waited_polls: pollCount,
+                    waited_ms: Date.now() - started,
+                },
+            });
         },
     );
 

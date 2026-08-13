@@ -66,6 +66,16 @@
     white-space: normal;
 }
 
+/* Explanatory text under a preference whose trade-off is not self-evident from its label. */
+.mcp-help-text {
+    font-size: 11px;
+    color: rgb(160, 160, 160);
+    margin-top: 2px;
+    margin-bottom: 6px;
+    margin-left: 4px;
+    white-space: normal;
+}
+
 .mcp-status {
     margin-bottom: 2px;
 }

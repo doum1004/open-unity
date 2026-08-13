@@ -22,7 +22,8 @@ export function registerPerformanceTools(server: McpServer, bridge: UnityBridge)
         },
         async (params) => {
             const response = await bridge.sendCommand("analyze_performance", params);
-            return formatToolResult(response);
+            // Narrowing here means asking for fewer `categories`, not a next page.
+            return formatToolResult(response, { toolName: "analyze_performance" });
         },
     );
 }

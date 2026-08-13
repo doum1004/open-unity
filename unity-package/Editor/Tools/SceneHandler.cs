@@ -151,7 +151,9 @@ namespace UnityAITools.Editor.Tools
                 var newScene = EditorSceneManager.NewScene(NewSceneSetup.DefaultGameObjects, NewSceneMode.Single);
                 var scenePath = sceneName.EndsWith(".unity") ? sceneName : sceneName + ".unity";
 
-                var dir = Path.GetDirectoryName(Path.Combine(Application.dataPath, "..", scenePath));
+                // scene_name is caller-supplied and reaches Directory.CreateDirectory below, so it
+                // is resolved through the guard rather than combined raw.
+                var dir = Path.GetDirectoryName(ProjectPathGuard.ResolveInsideProject(scenePath));
                 if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
                     Directory.CreateDirectory(dir);
 
